@@ -1,0 +1,698 @@
+<!DOCTYPE html>
+<html lang="no">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>TACTICAL OSM // 9-GRID CYBER & SONAR HUD</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Leaflet CSS & JS for ekte interaktiv OpenStreetMap uten API-nøkkel-feil + iframe-støtte -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Inter:wght@400;600;800&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --neon-green: #00ff66;
+            --neon-cyan: #00e5ff;
+            --neon-red: #ff2a55;
+            --neon-amber: #ffaa00;
+            --bg-dark: #05080a;
+        }
+        body {
+            background-color: var(--bg-dark);
+            color: #e2e8f0;
+            font-family: 'JetBrains Mono', monospace;
+            overflow-x: hidden;
+            user-select: none;
+        }
+        /* CRT Scanline & Grid effekter */
+        .scanlines {
+            background: linear-gradient(
+                rgba(18, 16, 16, 0) 50%, 
+                rgba(0, 0, 0, 0.35) 50%
+            ), linear-gradient(
+                90deg,
+                rgba(255, 0, 0, 0.03),
+                rgba(0, 255, 0, 0.01),
+                rgba(0, 0, 255, 0.03)
+            );
+            background-size: 100% 3px, 6px 100%;
+            pointer-events: none;
+        }
+        /* Kart-filtre for de 9 modusene */
+        .filter-mil { filter: invert(90%) hue-rotate(95deg) saturate(140%) contrast(115%) brightness(85%); }
+        .filter-led { filter: invert(95%) hue-rotate(180deg) saturate(250%) contrast(130%) brightness(95%); }
+        .filter-sonar { filter: invert(92%) hue-rotate(155deg) saturate(180%) contrast(120%) brightness(80%); }
+        .filter-reddot { filter: invert(94%) hue-rotate(315deg) saturate(220%) contrast(130%) brightness(75%); }
+        .filter-night { filter: invert(100%) grayscale(100%) contrast(140%) brightness(70%); }
+        .filter-amber { filter: invert(90%) sepia(100%) hue-rotate(5deg) saturate(300%) contrast(115%); }
+        .filter-fiber { filter: invert(92%) hue-rotate(230deg) saturate(200%) contrast(125%); }
+        .filter-mobile { filter: invert(88%) hue-rotate(130deg) saturate(160%) contrast(110%); }
+        .filter-clean { filter: contrast(105%) saturate(110%); }
+
+        /* Sonar & Radar animasjoner */
+        @keyframes radarSweep {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+        @keyframes pulseRing {
+            0% { transform: scale(0.3); opacity: 0.9; }
+            100% { transform: scale(2.4); opacity: 0; }
+        }
+        @keyframes blinkFast {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.2; }
+        }
+        .radar-sweep {
+            animation: radarSweep 4s linear infinite;
+            background: conic-gradient(from 0deg, rgba(0, 255, 102, 0.35) 0deg, rgba(0, 255, 102, 0) 75deg);
+        }
+        .radar-sweep-red {
+            animation: radarSweep 2.8s linear infinite;
+            background: conic-gradient(from 0deg, rgba(255, 42, 85, 0.45) 0deg, rgba(255, 42, 85, 0) 85deg);
+        }
+        .pulse-dot::after {
+            content: '';
+            position: absolute;
+            inset: -6px;
+            border-radius: 9999px;
+            border: 2px solid currentColor;
+            animation: pulseRing 1.8s cubic-bezier(0.24, 0, 0.38, 1) infinite;
+        }
+        .blink { animation: blinkFast 1.2s infinite; }
+
+        /* Custom scrollbar for terminal */
+        ::-webkit-scrollbar { width: 6px; height: 6px; }
+        ::-webkit-scrollbar-track { background: #020405; }
+        ::-webkit-scrollbar-thumb { background: #064e3b; border-radius: 3px; }
+        ::-webkit-scrollbar-thumb:hover { background: #00ff66; }
+
+        /* Skjul Leaflet attribusjon for renere taktisk HUD */
+        .leaflet-control-attribution { display: none !important; }
+        .leaflet-control-zoom { display: none !important; }
+    </style>
+</head>
+<body class="min-h-screen flex flex-col justify-between p-2 sm:p-3 gap-2">
+
+    <!-- TOPP TACTICAL HEADER & MOBIL HUD STATUSBAR -->
+    <header class="bg-slate-950/90 border border-emerald-500/40 rounded-lg p-2.5 flex flex-wrap items-center justify-between gap-2 shadow-[0_0_20px_rgba(0,255,102,0.1)]">
+        <div class="flex items-center gap-2.5">
+            <div class="w-3 h-3 rounded-full bg-emerald-400 blink shadow-[0_0_10px_#00ff66]"></div>
+            <div>
+                <h1 class="text-xs sm:text-sm font-bold tracking-wider text-emerald-400">GEO-CYBER C4ISR // OSM 9-GRID MATRIX</h1>
+                <p class="text-[10px] text-slate-400">NODE: NOR-BATNFJORD-01 // SAT-LINK: <span class="text-cyan-400">ACTIVE (98.4%)</span></p>
+            </div>
+        </div>
+
+        <!-- Hurtigvalg for visningsmodus (1-vindu fokus eller 9-rutenett) & Sektor -->
+        <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+            <select id="sectorSelect" onchange="changeSector(this.value)" class="bg-slate-900 border border-emerald-500/40 text-emerald-300 rounded px-2 py-1.5 focus:outline-none">
+                <option value="62.8931,7.6736,13">SEKTOR 01: BATNFJORDSØRA (HQ)</option>
+                <option value="59.9139,10.7522,13">SEKTOR 02: OSLO FIBER HUB</option>
+                <option value="63.4305,10.3951,13">SEKTOR 03: TRONDHEIM SONAR</option>
+                <option value="69.6492,18.9553,12">SEKTOR 04: TROMSØ ARCTIC NODE</option>
+                <option value="60.3913,5.3221,13">SEKTOR 05: BERGEN NAVAL GRID</option>
+            </select>
+
+            <button onclick="toggleGridMode()" id="gridToggleBtn" class="bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400 text-emerald-300 px-2.5 py-1.5 rounded font-semibold transition">
+                VISNING: 9-KART GRID
+            </button>
+            <button onclick="toggleIframeMode()" id="iframeToggleBtn" class="bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400 text-cyan-300 px-2.5 py-1.5 rounded font-semibold transition">
+                KILDE: LIVE OSM + IFRAME
+            </button>
+        </div>
+    </header>
+
+    <!-- HOVEDSEKSJON: 9-KART GRENSESNITT + MOBIL HUD KONTROLLPANEL -->
+    <main class="grid grid-cols-1 lg:grid-cols-12 gap-2.5 flex-grow">
+        
+        <!-- VENSTRE / SENTER: 9 KART GRENSESNITT VISNINGER (3x3 Rutenett) -->
+        <section id="mapGridContainer" class="lg:col-span-9 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2">
+            <!-- Genereres dynamisk via JS for alle 9 spesialiserte taktiske kartvinduer -->
+        </section>
+
+        <!-- HØYRE: MOBIL HUD MAL & KONTROLLPANEL (D-Pad, Zoom, Node-telemetri, Iframe-mal) -->
+        <aside class="lg:col-span-3 bg-slate-950/95 border border-cyan-500/40 rounded-lg p-3 flex flex-col justify-between gap-3 shadow-[0_0_20px_rgba(0,229,255,0.08)]">
+            
+            <!-- Mobil HUD Topp-telemetri -->
+            <div class="border-b border-slate-800 pb-2">
+                <div class="flex justify-between items-center mb-1">
+                    <span class="text-[11px] font-bold text-cyan-400 tracking-widest">MOBILE HUD CONTROLLER</span>
+                    <span class="text-[10px] px-1.5 py-0.5 bg-emerald-500/20 text-emerald-300 rounded border border-emerald-500/40">5G-MIL</span>
+                </div>
+                <div class="grid grid-cols-2 gap-1.5 text-[10px] bg-slate-900/90 p-2 rounded border border-slate-800">
+                    <div>LAT: <span id="hudLat" class="text-emerald-400 font-bold">62.8931° N</span></div>
+                    <div>LON: <span id="hudLon" class="text-emerald-400 font-bold">07.6736° E</span></div>
+                    <div>ZOOM: <span id="hudZoom" class="text-cyan-400 font-bold">LVL 13</span></div>
+                    <div>PING: <span id="hudPing" class="text-amber-400 font-bold">11 ms</span></div>
+                </div>
+            </div>
+
+            <!-- Taktisk Mobil D-Pad Navigasjon & Zoom -->
+            <div class="flex flex-col items-center bg-slate-900/60 p-2.5 rounded-lg border border-slate-800">
+                <span class="text-[10px] text-slate-400 mb-2 tracking-wider">PANORERING & ZOOM KONTROLL</span>
+                <div class="grid grid-cols-3 gap-1.5 w-36">
+                    <div></div>
+                    <button onclick="panAllMaps(0.015, 0)" class="p-2.5 bg-slate-800 hover:bg-emerald-600/40 active:bg-emerald-500 text-emerald-400 border border-emerald-500/40 rounded text-xs font-bold">▲</button>
+                    <div></div>
+                    <button onclick="panAllMaps(0, -0.025)" class="p-2.5 bg-slate-800 hover:bg-emerald-600/40 active:bg-emerald-500 text-emerald-400 border border-emerald-500/40 rounded text-xs font-bold">◀</button>
+                    <button onclick="resetSector()" class="p-2.5 bg-cyan-900/50 hover:bg-cyan-600/40 text-cyan-300 border border-cyan-400/50 rounded text-[10px] font-bold">HQ</button>
+                    <button onclick="panAllMaps(0, 0.025)" class="p-2.5 bg-slate-800 hover:bg-emerald-600/40 active:bg-emerald-500 text-emerald-400 border border-emerald-500/40 rounded text-xs font-bold">▶</button>
+                    <div></div>
+                    <button onclick="panAllMaps(-0.015, 0)" class="p-2.5 bg-slate-800 hover:bg-emerald-600/40 active:bg-emerald-500 text-emerald-400 border border-emerald-500/40 rounded text-xs font-bold">▼</button>
+                    <div></div>
+                </div>
+
+                <!-- Zoom & Scan knapper -->
+                <div class="grid grid-cols-3 gap-1.5 w-full mt-2.5">
+                    <button onclick="zoomAllMaps(1)" class="py-1.5 bg-slate-800 hover:bg-cyan-500/30 border border-cyan-500/40 rounded text-cyan-300 text-xs font-bold">+ ZOOM</button>
+                    <button onclick="triggerCyberPulse()" class="py-1.5 bg-rose-950/70 hover:bg-rose-600/40 border border-rose-500/60 rounded text-rose-300 text-[10px] font-bold">SONAR PING</button>
+                    <button onclick="zoomAllMaps(-1)" class="py-1.5 bg-slate-800 hover:bg-cyan-500/30 border border-cyan-500/40 rounded text-cyan-300 text-xs font-bold">- ZOOM</button>
+                </div>
+            </div>
+
+            <!-- Knutepunkt & Lag-brytere -->
+            <div class="space-y-1.5 text-[11px]">
+                <span class="text-[10px] text-slate-400 tracking-wider block">AKTIVE INFRASTRUKTUR-LAG</span>
+                <label class="flex items-center justify-between bg-slate-900 px-2.5 py-1.5 rounded border border-slate-800 cursor-pointer">
+                    <span class="text-emerald-300">● Mobilmast & 5G Server Node</span>
+                    <input type="checkbox" checked onchange="toggleLayer('mast', this.checked)" class="accent-emerald-500">
+                </label>
+                <label class="flex items-center justify-between bg-slate-900 px-2.5 py-1.5 rounded border border-slate-800 cursor-pointer">
+                    <span class="text-cyan-300">● Fiber Nettverk Knutepunkt</span>
+                    <input type="checkbox" checked onchange="toggleLayer('fiber', this.checked)" class="accent-cyan-500">
+                </label>
+                <label class="flex items-center justify-between bg-slate-900 px-2.5 py-1.5 rounded border border-slate-800 cursor-pointer">
+                    <span class="text-rose-400">● Militær & Red-Dot Cyber</span>
+                    <input type="checkbox" checked onchange="toggleLayer('mil', this.checked)" class="accent-rose-500">
+                </label>
+            </div>
+
+            <!-- OpenStreetMap Iframe Mal Kode-eksportør -->
+            <div class="bg-black/80 border border-emerald-500/30 rounded p-2">
+                <div class="flex justify-between items-center mb-1">
+                    <span class="text-[10px] text-emerald-400 font-bold">OSM IFRAME EMBED MAL</span>
+                    <button onclick="copyIframeTemplate()" id="copyBtn" class="text-[10px] bg-emerald-600/30 hover:bg-emerald-500/50 text-emerald-200 px-2 py-0.5 rounded border border-emerald-400/50">
+                        KOPIER MAL
+                    </button>
+                </div>
+                <textarea id="osmIframeCode" readonly rows="3" class="w-full bg-slate-950 text-[9px] text-emerald-300/90 p-1.5 rounded border border-slate-800 font-mono focus:outline-none"></textarea>
+            </div>
+        </aside>
+    </main>
+
+    <!-- BUNN: SVART TERMINAL LOG MED GRØNN TEKST (IP-OMRÅDE, MAST LOKASJON, FIBER & MILITÆR KNUTEPUNKT) -->
+    <footer class="bg-black border border-emerald-500/50 rounded-lg p-2.5 shadow-[0_0_25px_rgba(0,255,102,0.12)]">
+        <div class="flex flex-wrap items-center justify-between border-b border-emerald-900/80 pb-1.5 mb-1.5 gap-2">
+            <div class="flex items-center gap-2">
+                <span class="inline-block w-2 h-2 bg-emerald-500 rounded-full animate-ping"></span>
+                <span class="text-xs font-bold text-emerald-400 tracking-wider">SYS-TERMINAL // TELEMETRI, IP-SUBNETT & KNUTEPUNKT-LOGG</span>
+            </div>
+            <div class="flex items-center gap-1.5 text-[10px]">
+                <button onclick="addCustomLog('SCAN')" class="px-2 py-0.5 bg-emerald-950 hover:bg-emerald-800 text-emerald-300 border border-emerald-600/50 rounded">SKANN IP-RANGE</button>
+                <button onclick="addCustomLog('MAST')" class="px-2 py-0.5 bg-emerald-950 hover:bg-emerald-800 text-emerald-300 border border-emerald-600/50 rounded">PING MOBILMAST</button>
+                <button onclick="addCustomLog('FIBER')" class="px-2 py-0.5 bg-emerald-950 hover:bg-emerald-800 text-emerald-300 border border-emerald-600/50 rounded">SPOR FIBER-NODE</button>
+                <button onclick="clearTerminal()" class="px-2 py-0.5 bg-slate-900 hover:bg-rose-950 text-rose-400 border border-rose-800/50 rounded">TØM LOGG</button>
+            </div>
+        </div>
+        
+        <!-- Terminal Output Vindu -->
+        <div id="terminalLog" class="h-36 sm:h-40 overflow-y-auto font-mono text-[11px] leading-relaxed text-emerald-400 space-y-1 pr-1">
+            <!-- Logglinjer injiseres live her -->
+        </div>
+    </footer>
+
+    <script>
+        // ============================================================================
+        // KONFIGURASJON AV DE 9 SPESIALISERTE KART- OG IFRAME-MALENE
+        // ============================================================================
+        const MAP_CONFIGS = [
+            {
+                id: 'map-1',
+                code: 'CH-01 // MIL-TAC',
+                title: 'MILITÆR KART IFRAME',
+                badgeColor: 'text-emerald-400 border-emerald-500/50 bg-emerald-950/70',
+                filterClass: 'filter-mil',
+                overlayType: 'radar-green',
+                telemetry: 'GRID: 32V MQ 3241 7512 | DEFCON 3'
+            },
+            {
+                id: 'map-2',
+                code: 'CH-02 // LED-OPTIC',
+                title: 'LED-LYS KART IFRAME',
+                badgeColor: 'text-cyan-300 border-cyan-500/50 bg-cyan-950/70',
+                filterClass: 'filter-led',
+                overlayType: 'led-grid',
+                telemetry: 'LUX-VECTOR: 94% | FIBER-ILLUM: ON'
+            },
+            {
+                id: 'map-3',
+                code: 'CH-03 // TELE-SONAR',
+                title: 'TELEMETRISK SONAR KART',
+                badgeColor: 'text-teal-300 border-teal-500/50 bg-teal-950/70',
+                filterClass: 'filter-sonar',
+                overlayType: 'sonar-waves',
+                telemetry: 'FREQ: 42.8 kHz | DEPTH/ECHO: SYNC'
+            },
+            {
+                id: 'map-4',
+                code: 'CH-04 // RED-CYBER',
+                title: 'RED DOT CYBER SONAR',
+                badgeColor: 'text-rose-400 border-rose-500/60 bg-rose-950/80',
+                filterClass: 'filter-reddot',
+                overlayType: 'radar-red',
+                telemetry: 'THREAT-SCAN: 3 SIGS | INTRUSION: 0'
+            },
+            {
+                id: 'map-5',
+                code: 'CH-05 // MOB-CTRL',
+                title: 'MOBIL KONTROLL IFRAME',
+                badgeColor: 'text-amber-300 border-amber-500/50 bg-amber-950/70',
+                filterClass: 'filter-mobile',
+                overlayType: 'mobile-crosshair',
+                telemetry: '5G-NR BAND n78 | UPLINK: 1.4 Gbps'
+            },
+            {
+                id: 'map-6',
+                code: 'CH-06 // MAST-SRV',
+                title: 'MOBILMAST SERVER NODE',
+                badgeColor: 'text-emerald-300 border-emerald-500/50 bg-emerald-950/70',
+                filterClass: 'filter-night',
+                overlayType: 'mast-nodes',
+                telemetry: 'TOWER: TWR-NO-884 | LOAD: 41%'
+            },
+            {
+                id: 'map-7',
+                code: 'CH-07 // FIBER-HUB',
+                title: 'FIBER NETTVERK KNUTEPUNKT',
+                badgeColor: 'text-indigo-300 border-indigo-500/50 bg-indigo-950/70',
+                filterClass: 'filter-fiber',
+                overlayType: 'fiber-links',
+                telemetry: 'BACKBONE: 400GbE | LATENCY: 1.8ms'
+            },
+            {
+                id: 'map-8',
+                code: 'CH-08 // MIL-NODE',
+                title: 'MILITÆR KNUTEPUNKT IFRAME',
+                badgeColor: 'text-amber-400 border-amber-500/60 bg-amber-950/70',
+                filterClass: 'filter-amber',
+                overlayType: 'mil-hub',
+                telemetry: 'SATCOM-RELAY: LOCKED | AES-256'
+            },
+            {
+                id: 'map-9',
+                code: 'CH-09 // OSM-RAW',
+                title: 'OPENSTREETMAP DIREKTE IFRAME',
+                badgeColor: 'text-sky-300 border-sky-500/50 bg-sky-950/70',
+                filterClass: 'filter-clean',
+                overlayType: 'osm-hud',
+                telemetry: 'OSM-TILE SERVER // LIVE RENDER'
+            }
+        ];
+
+        // Global tilstand
+        let currentLat = 62.8931;
+        let currentLon = 7.6736;
+        let currentZoom = 13;
+        let mapInstances = [];
+        let layerGroups = { mast: [], fiber: [], mil: [] };
+        let isSingleFocus = false;
+        let focusedMapIndex = null;
+        let useRawIframeMode = false;
+
+        // ============================================================================
+        // INITIALISERING AV 9 KART-RUTER MED CYBER-ANIMASJONER OG LEAFLET/IFRAME
+        // ============================================================================
+        function initGrid() {
+            const container = document.getElementById('mapGridContainer');
+            container.innerHTML = '';
+            mapInstances = [];
+            layerGroups = { mast: [], fiber: [], mil: [] };
+
+            MAP_CONFIGS.forEach((cfg, index) => {
+                const card = document.createElement('div');
+                card.id = `card-${index}`;
+                card.className = `relative bg-slate-950 border border-slate-800 hover:border-emerald-500/60 rounded-lg overflow-hidden h-52 sm:h-56 xl:h-60 flex flex-col justify-between transition-all duration-300 group shadow-lg`;
+
+                // Bygg overlay-animasjoner basert på karttype
+                let cyberOverlayHTML = '';
+                if (cfg.overlayType === 'radar-green') {
+                    cyberOverlayHTML = `
+                        <div class="absolute inset-0 pointer-events-none flex items-center justify-center overflow-hidden">
+                            <div class="w-48 h-48 rounded-full border border-emerald-500/30 radar-sweep"></div>
+                            <div class="absolute w-32 h-32 rounded-full border border-emerald-400/20"></div>
+                            <div class="absolute w-16 h-16 rounded-full border border-emerald-400/30"></div>
+                        </div>`;
+                } else if (cfg.overlayType === 'radar-red') {
+                    cyberOverlayHTML = `
+                        <div class="absolute inset-0 pointer-events-none flex items-center justify-center overflow-hidden">
+                            <div class="w-52 h-52 rounded-full border border-rose-500/40 radar-sweep-red"></div>
+                            <div class="absolute top-1/3 left-1/3 w-2.5 h-2.5 bg-rose-500 rounded-full text-rose-500 pulse-dot"></div>
+                            <div class="absolute bottom-1/3 right-1/4 w-2 h-2 bg-rose-500 rounded-full text-rose-500 pulse-dot"></div>
+                        </div>`;
+                } else if (cfg.overlayType === 'sonar-waves') {
+                    cyberOverlayHTML = `
+                        <div class="absolute inset-0 pointer-events-none flex items-center justify-center">
+                            <div class="w-12 h-12 rounded-full border-2 border-teal-400/70 text-teal-400 pulse-dot"></div>
+                            <div class="w-36 h-36 rounded-full border border-dashed border-teal-400/30 animate-spin" style="animation-duration: 18s;"></div>
+                        </div>`;
+                } else if (cfg.overlayType === 'mobile-crosshair') {
+                    cyberOverlayHTML = `
+                        <div class="absolute inset-0 pointer-events-none flex items-center justify-center">
+                            <div class="w-full h-[1px] bg-amber-400/25"></div>
+                            <div class="h-full w-[1px] bg-amber-400/25 absolute"></div>
+                            <div class="w-16 h-16 border border-amber-400/60 rounded-sm"></div>
+                        </div>`;
+                } else if (cfg.overlayType === 'led-grid') {
+                    cyberOverlayHTML = `
+                        <div class="absolute inset-0 pointer-events-none bg-[radial-gradient(circle,rgba(0,229,255,0.22)_1.5px,transparent_1.5px)] bg-[size:18px_18px]"></div>`;
+                }
+
+                card.innerHTML = `
+                    <!-- Topp HUD Bar i hvert enkelt iframe-vindu -->
+                    <div class="relative z-20 flex items-center justify-between px-2 py-1 bg-slate-950/85 border-b border-slate-800/90 backdrop-blur-xs">
+                        <div class="flex items-center gap-1.5 truncate">
+                            <span class="text-[9px] font-bold px-1.5 py-0.2 rounded border ${cfg.badgeColor}">${cfg.code}</span>
+                            <span class="text-[10px] font-semibold text-slate-200 truncate">${cfg.title}</span>
+                        </div>
+                        <button onclick="focusSingleMap(${index})" class="text-[9px] text-slate-400 hover:text-emerald-400 px-1.5 py-0.5 bg-slate-900 rounded border border-slate-700">
+                            ⤢
+                        </button>
+                    </div>
+
+                    <!-- Kart / Iframe Visningsflate -->
+                    <div class="relative flex-grow w-full h-full overflow-hidden bg-slate-900">
+                        <div id="${cfg.id}" class="w-full h-full ${cfg.filterClass} transition-all duration-300"></div>
+                        ${cyberOverlayHTML}
+                        <div class="absolute inset-0 scanlines z-10"></div>
+                    </div>
+
+                    <!-- Bunn Telemetri-linje -->
+                    <div class="relative z-20 flex items-center justify-between px-2 py-1 bg-slate-950/90 border-t border-slate-800 text-[9px] text-slate-400">
+                        <span class="truncate">${cfg.telemetry}</span>
+                        <span class="text-emerald-400 font-bold">LIVE</span>
+                    </div>
+                `;
+                container.appendChild(card);
+
+                // Initialiser interaktiv OpenStreetMap eller ren OSM iframe
+                if (useRawIframeMode) {
+                    renderRawOsmIframe(cfg.id, currentLat, currentLon, currentZoom);
+                } else {
+                    initLeafletInstance(cfg.id, index);
+                }
+            });
+
+            updateIframeEmbedCode();
+        }
+
+        // ============================================================================
+        // OPPRETT INTERAKTIV OPENSTREETMAP MED KNUTEPUNKT (MAST, FIBER, MILITÆR)
+        // ============================================================================
+        function initLeafletInstance(elementId, index) {
+            const map = L.map(elementId, {
+                center: [currentLat, currentLon],
+                zoom: currentZoom,
+                zoomControl: false,
+                attributionControl: false
+            });
+
+            L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                maxZoom: 19
+            }).addTo(map);
+
+            // Legg til taktiske knutepunkter rundt senterkoordinatene
+            const mastLayer = L.layerGroup().addTo(map);
+            const fiberLayer = L.layerGroup().addTo(map);
+            const milLayer = L.layerGroup().addTo(map);
+
+            populateTacticalNodes(mastLayer, fiberLayer, milLayer, currentLat, currentLon);
+
+            layerGroups.mast.push(mastLayer);
+            layerGroups.fiber.push(fiberLayer);
+            layerGroups.mil.push(milLayer);
+
+            // Synkroniser koordinater ved bruker-dra
+            map.on('moveend', () => {
+                const center = map.getCenter();
+                updateHudCoords(center.lat, center.lng, map.getZoom());
+            });
+
+            mapInstances.push(map);
+        }
+
+        // ============================================================================
+        // REN OPENSTREETMAP IFRAME-GENERATOR (EKTE <IFRAME> FRA OPENSTREETMAP.ORG)
+        // ============================================================================
+        function getOsmBboxUrl(lat, lon, zoom) {
+            const delta = 0.045 / Math.pow(2, zoom - 12);
+            const minLon = (lon - delta * 1.5).toFixed(5);
+            const minLat = (lat - delta).toFixed(5);
+            const maxLon = (lon + delta * 1.5).toFixed(5);
+            const maxLat = (lat + delta).toFixed(5);
+            return `https://www.openstreetmap.org/export/embed.html?bbox=${minLon}%2C${minLat}%2C${maxLon}%2C${maxLat}&layer=mapnik&marker=${lat.toFixed(5)}%2C${lon.toFixed(5)}`;
+        }
+
+        function renderRawOsmIframe(elementId, lat, lon, zoom) {
+            const el = document.getElementById(elementId);
+            const url = getOsmBboxUrl(lat, lon, zoom);
+            el.innerHTML = `<iframe src="${url}" class="w-full h-full border-0 pointer-events-auto" loading="lazy" title="OpenStreetMap Tactical Frame"></iframe>`;
+        }
+
+        // ============================================================================
+        // POPULER MOBILMASTER, FIBER-KNUTEPUNKT OG MILITÆRE NODER PÅ KARTET
+        // ============================================================================
+        function populateTacticalNodes(mastLayer, fiberLayer, milLayer, lat, lon) {
+            mastLayer.clearLayers();
+            fiberLayer.clearLayers();
+            milLayer.clearLayers();
+
+            // 1. Mobilmast & 5G Server Noder (Grønne/Cyan sirkler)
+            const masts = [
+                [lat + 0.008, lon - 0.012, '5G-MAST #01 (10.24.88.14)'],
+                [lat - 0.006, lon + 0.014, '5G-MAST #02 (10.24.88.19)'],
+                [lat + 0.012, lon + 0.009, 'EDGE-SERVER NODE #03 (10.24.89.2)']
+            ];
+            masts.forEach(m => {
+                L.circleMarker([m[0], m[1]], {
+                    radius: 6, color: '#00ff66', fillColor: '#00ff66', fillOpacity: 0.7, weight: 2
+                }).bindTooltip(m[2]).addTo(mastLayer);
+            });
+
+            // 2. Fiber Nettverk Knutepunkt & Stamlinje (Cyan linjer + noder)
+            const fiberPoints = [
+                [lat - 0.014, lon - 0.018],
+                [lat - 0.002, lon - 0.004],
+                [lat + 0.005, lon + 0.008],
+                [lat + 0.015, lon + 0.022]
+            ];
+            L.polyline(fiberPoints, { color: '#00e5ff', weight: 2.5, dashArray: '6, 6' }).addTo(fiberLayer);
+            fiberPoints.forEach((pt, idx) => {
+                L.circleMarker(pt, {
+                    radius: 5, color: '#00e5ff', fillColor: '#0284c7', fillOpacity: 0.9, weight: 2
+                }).bindTooltip(`FIBER-HUB F-${idx + 101} (400G)`).addTo(fiberLayer);
+            });
+
+            // 3. Militær Knutepunkt & Red-Dot Cyber Mål (Røde/Amber markører)
+            const milNodes = [
+                [lat + 0.002, lon - 0.003, 'MIL-HQ RELAY // SECURE'],
+                [lat - 0.009, lon + 0.005, 'CYBER-SONAR SENSOR // RED-DOT']
+            ];
+            milNodes.forEach(n => {
+                L.circleMarker([n[0], n[1]], {
+                    radius: 7, color: '#ff2a55', fillColor: '#ff2a55', fillOpacity: 0.65, weight: 2
+                }).bindTooltip(n[2]).addTo(milLayer);
+            });
+        }
+
+        // ============================================================================
+        // KONTROLLFUNKSJONER FOR ALLE 9 KART & MOBIL HUD
+        // ============================================================================
+        function updateAllMaps() {
+            updateHudCoords(currentLat, currentLon, currentZoom);
+            updateIframeEmbedCode();
+
+            if (useRawIframeMode) {
+                MAP_CONFIGS.forEach(cfg => renderRawOsmIframe(cfg.id, currentLat, currentLon, currentZoom));
+            } else {
+                mapInstances.forEach((map, idx) => {
+                    map.setView([currentLat, currentLon], currentZoom);
+                    populateTacticalNodes(layerGroups.mast[idx], layerGroups.fiber[idx], layerGroups.mil[idx], currentLat, currentLon);
+                });
+            }
+        }
+
+        function panAllMaps(dLat, dLon) {
+            currentLat += dLat;
+            currentLon += dLon;
+            updateAllMaps();
+            appendTerminalLog(`[NAV-HUD] Koordinater justert -> LAT: ${currentLat.toFixed(4)}° N | LON: ${currentLon.toFixed(4)}° E`);
+        }
+
+        function zoomAllMaps(delta) {
+            currentZoom = Math.max(4, Math.min(18, currentZoom + delta));
+            updateAllMaps();
+            appendTerminalLog(`[OPTICS] Zoom-nivå satt til LVL-${currentZoom} på alle 9 kartvinduer.`);
+        }
+
+        function changeSector(val) {
+            const [lat, lon, zoom] = val.split(',').map(Number);
+            currentLat = lat;
+            currentLon = lon;
+            currentZoom = zoom;
+            updateAllMaps();
+            const label = document.getElementById('sectorSelect').selectedOptions[0].text;
+            appendTerminalLog(`[SECTOR-SWITCH] Laster inn ${label} | IP-Subnett: 10.${Math.floor(Math.random()*200+10)}.0.0/16`);
+        }
+
+        function resetSector() {
+            changeSector(document.getElementById('sectorSelect').value);
+            appendTerminalLog(`[HQ-LOCK] Sentrert alle 9 iframes tilbake på hovedknutepunkt.`);
+        }
+
+        function toggleLayer(type, visible) {
+            if (useRawIframeMode) return;
+            mapInstances.forEach((map, idx) => {
+                const layer = layerGroups[type][idx];
+                if (visible) {
+                    layer.addTo(map);
+                } else {
+                    map.removeLayer(layer);
+                }
+            });
+            appendTerminalLog(`[LAYER-CTRL] Infrastruktur-lag [${type.toUpperCase()}] satt til: ${visible ? 'AKTIV' : 'SKJULT'}`);
+        }
+
+        function focusSingleMap(index) {
+            const container = document.getElementById('mapGridContainer');
+            if (focusedMapIndex === index) {
+                // Gå tilbake til 9-grid
+                focusedMapIndex = null;
+                container.className = 'lg:col-span-9 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2';
+                MAP_CONFIGS.forEach((_, i) => {
+                    const card = document.getElementById(`card-${i}`);
+                    card.classList.remove('hidden', 'h-[520px]');
+                    card.classList.add('h-52', 'sm:h-56', 'xl:h-60');
+                });
+                document.getElementById('gridToggleBtn').innerText = 'VISNING: 9-KART GRID';
+            } else {
+                // Maksimer valgt kartvindu
+                focusedMapIndex = index;
+                container.className = 'lg:col-span-9 grid grid-cols-1 gap-2';
+                MAP_CONFIGS.forEach((_, i) => {
+                    const card = document.getElementById(`card-${i}`);
+                    if (i === index) {
+                        card.classList.remove('hidden', 'h-52', 'sm:h-56', 'xl:h-60');
+                        card.classList.add('h-[520px]');
+                    } else {
+                        card.classList.add('hidden');
+                    }
+                });
+                document.getElementById('gridToggleBtn').innerText = 'TILBAKE TIL 9-GRID';
+            }
+            setTimeout(() => {
+                mapInstances.forEach(m => m.invalidateSize());
+            }, 250);
+        }
+
+        function toggleGridMode() {
+            if (focusedMapIndex !== null) {
+                focusSingleMap(focusedMapIndex);
+            } else {
+                focusSingleMap(0);
+            }
+        }
+
+        function toggleIframeMode() {
+            useRawIframeMode = !useRawIframeMode;
+            const btn = document.getElementById('iframeToggleBtn');
+            btn.innerText = useRawIframeMode ? 'KILDE: REN OSM <IFRAME>' : 'KILDE: LIVE OSM + IFRAME';
+            initGrid();
+            appendTerminalLog(`[RENDER-ENGINE] Byttet kartmotor til: ${useRawIframeMode ? 'OpenStreetMap.org Embed <IFRAME>' : 'Interaktiv OSM Taktisk Layer'}`);
+        }
+
+        function triggerCyberPulse() {
+            const ping = Math.floor(Math.random() * 14) + 6;
+            document.getElementById('hudPing').innerText = `${ping} ms`;
+            appendTerminalLog(`[SONAR-PING] Aktiv puls sendt fra mobil-HUD (${currentLat.toFixed(4)}, ${currentLon.toFixed(4)}) -> Svar fra 3 mobilmaster & 4 fiber-noder (${ping}ms).`);
+        }
+
+        function updateHudCoords(lat, lon, zoom) {
+            document.getElementById('hudLat').innerText = `${lat.toFixed(4)}° N`;
+            document.getElementById('hudLon').innerText = `${lon.toFixed(4)}° E`;
+            document.getElementById('hudZoom').innerText = `LVL ${zoom}`;
+        }
+
+        function updateIframeEmbedCode() {
+            const url = getOsmBboxUrl(currentLat, currentLon, currentZoom);
+            const code = `<iframe width="100%" height="450" frameborder="0" src="${url}" style="filter: invert(90%) hue-rotate(95deg) contrast(115%); border: 1px solid #00ff66;"></iframe>`;
+            document.getElementById('osmIframeCode').value = code;
+        }
+
+        function copyIframeTemplate() {
+            const textarea = document.getElementById('osmIframeCode');
+            textarea.select();
+            document.execCommand('copy');
+            const btn = document.getElementById('copyBtn');
+            btn.innerText = 'KOPIERT!';
+            setTimeout(() => btn.innerText = 'KOPIER MAL', 1500);
+            appendTerminalLog(`[EXPORT] OpenStreetMap taktisk <iframe>-mal kopiert til utklippstavle.`);
+        }
+
+        // ============================================================================
+        // SVART TERMINAL LOGG MED GRØNN TEKST (IP, MAST, FIBER & MILITÆR KNUTEPUNKT)
+        // ============================================================================
+        const TELEMETRY_TEMPLATES = [
+            () => `[IP-RANGE] Subnett 10.244.${Math.floor(Math.random()*255)}.0/24 allokert | Gateway: 10.244.1.1 | Status: KRYPTERT (AES-256-GCM)`,
+            () => `[MOBIL-MAST] Lokasjon: ${currentLat.toFixed(4)}N, ${currentLon.toFixed(4)}E | Cell-ID: NOR-5G-${Math.floor(1000+Math.random()*8999)} | Signal: -68 dBm (NR-78)`,
+            () => `[FIBER-NODE] Knutepunkt FIBER-TRK-${Math.floor(10+Math.random()*89)} | Kapasitet: 400 Gbps DWDM | Optisk demping: 0.18 dB/km`,
+            () => `[MAST-SERVER] Edge-Node SRV-NO-${Math.floor(100+Math.random()*899)} | CPU: ${Math.floor(18+Math.random()*35)}% | Ruting-tabell oppdatert`,
+            () => `[MIL-NODE] Taktisk relé MIL-SAT-${Math.floor(10+Math.random()*90)} | Link-16 & IFF verifisert | Ingen uautorisert trafikk i IP-område 172.16.40.0/22`,
+            () => `[RED-SONAR] Cyber-sonar sweep fullført rundt ${currentLat.toFixed(3)}N | 0 pakketap | Latens til kjernenett: ${Math.floor(4+Math.random()*12)}ms`
+        ];
+
+        function appendTerminalLog(message) {
+            const term = document.getElementById('terminalLog');
+            const now = new Date();
+            const ts = now.toTimeString().split(' ')[0] + '.' + String(now.getMilliseconds()).padStart(3, '0');
+            const line = document.createElement('div');
+            line.className = 'hover:bg-emerald-950/40 px-1 rounded';
+            line.innerHTML = `<span class="text-emerald-600">[${ts}]</span> <span class="text-emerald-400">${message}</span>`;
+            term.appendChild(line);
+
+            // Behold maks 60 linjer for optimal ytelse
+            while (term.children.length > 60) {
+                term.removeChild(term.firstChild);
+            }
+            term.scrollTop = term.scrollHeight;
+        }
+
+        function addCustomLog(type) {
+            if (type === 'SCAN') {
+                appendTerminalLog(`[IP-SCAN] Skannet CIDR 10.244.88.0/24 -> 14 aktive server-noder, 3 mobilmaster og 2 militære reléer funnet.`);
+            } else if (type === 'MAST') {
+                appendTerminalLog(`[MAST-PING] Mobilmast TWR-BATNFJORD-01 (${currentLat.toFixed(4)}N, ${currentLon.toFixed(4)}E) -> RTT: 8.4ms | Sektor 1-3 ONLINE.`);
+            } else if (type === 'FIBER') {
+                appendTerminalLog(`[FIBER-TRACE] Rute: HQ-Node -> Stamfiber E39-NORD -> Knutepunkt F-104 -> Uplink OK (0% packet loss).`);
+            }
+        }
+
+        function clearTerminal() {
+            document.getElementById('terminalLog').innerHTML = '';
+            appendTerminalLog(`[SYS] Terminal-buffer tømt. Lytter på telemetri-strøm...`);
+        }
+
+        // Start applikasjonen ved lasting
+        window.onload = function () {
+            initGrid();
+            appendTerminalLog(`[BOOT] GEO-CYBER C4ISR System initialisert. 9 OpenStreetMap grensesnitt lastet.`);
+            appendTerminalLog(`[NET] Koblet til Mobilmast Server Node & Fiber Nettverk Knutepunkt (IP: 10.244.88.14/24).`);
+            
+            // Automatisk live-telemetri hvert 3.5 sekund
+            setInterval(() => {
+                const randomLog = TELEMETRY_TEMPLATES[Math.floor(Math.random() * TELEMETRY_TEMPLATES.length)]();
+                appendTerminalLog(randomLog);
+            }, 3500);
+        };
+    </script>
+</body>
+</html>
